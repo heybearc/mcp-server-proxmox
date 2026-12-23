@@ -1,5 +1,7 @@
-import axios, { AxiosInstance } from 'axios';
+import axios, { AxiosError, AxiosInstance, InternalAxiosRequestConfig } from 'axios';
 import https from 'https';
+
+type RetryableRequest = InternalAxiosRequestConfig & { __authRetried?: boolean };
 
 export interface ProxmoxConfig {
   host: string;
@@ -57,6 +59,7 @@ export class ProxmoxClient {
   private config: ProxmoxConfig;
   private ticket?: string;
   private csrfToken?: string;
+  private authFlight?: Promise<void>;
 
   constructor(config?: ProxmoxConfig) {
     // Default configuration - can be overridden by environment variables
@@ -65,8 +68,8 @@ export class ProxmoxClient {
       port: parseInt(process.env.PROXMOX_PORT || '8006'),
       username: process.env.PROXMOX_USERNAME || 'root',
       password: process.env.PROXMOX_PASSWORD,
-      token: process.env.PROXMOX_TOKEN,
-      tokenName: process.env.PROXMOX_TOKEN_NAME,
+      token: process.env.PROXMOX_TOKEN?.trim() || undefined,
+      tokenName: process.env.PROXMOX_TOKEN_NAME?.trim() || undefined,
       realm: process.env.PROXMOX_REALM || 'pam',
       verifySSL: process.env.PROXMOX_VERIFY_SSL !== 'false',
       ...config,
@@ -80,25 +83,63 @@ export class ProxmoxClient {
       }),
     });
 
-    // Add request interceptor to handle authentication
     this.client.interceptors.request.use(async (config) => {
-      if (!this.ticket && !this.config.token) {
-        await this.authenticate();
-      }
-
-      if (this.config.token && this.config.tokenName) {
-        // Use API token authentication
-        config.headers.Authorization = `PVEAPIToken=${this.config.username}@${this.config.realm}!${this.config.tokenName}=${this.config.token}`;
-      } else if (this.ticket) {
-        // Use ticket authentication
-        config.headers.Cookie = `PVEAuthCookie=${this.ticket}`;
-        if (this.csrfToken) {
-          config.headers.CSRFPreventionToken = this.csrfToken;
-        }
-      }
-
+      await this.ensureAuth();
+      this.applyAuth(config);
       return config;
     });
+
+    // A ticket is cached for the life of this process. Proxmox tickets expire
+    // after two hours, and a long-lived MCP then sends "invalid PVE ticket"
+    // on every call. Drop it and log in again, once.
+    this.client.interceptors.response.use(
+      (response) => response,
+      async (error: AxiosError) => {
+        const config = error.config as RetryableRequest | undefined;
+        const status = error.response?.status;
+        if (!config || status !== 401 || config.__authRetried || this.usingToken()) {
+          return Promise.reject(error);
+        }
+        config.__authRetried = true;
+        this.ticket = undefined;
+        this.csrfToken = undefined;
+        await this.ensureAuth();
+        this.applyAuth(config);
+        return this.client.request(config);
+      },
+    );
+  }
+
+  private usingToken(): boolean {
+    return Boolean(this.config.token && this.config.tokenName);
+  }
+
+  private applyAuth(config: InternalAxiosRequestConfig): void {
+    if (this.usingToken()) {
+      config.headers.set(
+        'Authorization',
+        `PVEAPIToken=${this.config.username}@${this.config.realm}!${this.config.tokenName}=${this.config.token}`,
+      );
+      return;
+    }
+    if (this.ticket) {
+      config.headers.set('Cookie', `PVEAuthCookie=${this.ticket}`);
+      if (this.csrfToken) {
+        config.headers.set('CSRFPreventionToken', this.csrfToken);
+      }
+    }
+  }
+
+  private async ensureAuth(): Promise<void> {
+    if (this.usingToken() || this.ticket) {
+      return;
+    }
+    if (!this.authFlight) {
+      this.authFlight = this.authenticate().finally(() => {
+        this.authFlight = undefined;
+      });
+    }
+    await this.authFlight;
   }
 
   private async authenticate(): Promise<void> {
@@ -109,10 +150,10 @@ export class ProxmoxClient {
     try {
       const response = await axios.post(
         `https://${this.config.host}:${this.config.port}/api2/json/access/ticket`,
-        {
+        new URLSearchParams({
           username: `${this.config.username}@${this.config.realm}`,
           password: this.config.password,
-        },
+        }),
         {
           httpsAgent: new https.Agent({
             rejectUnauthorized: this.config.verifySSL,
@@ -130,7 +171,36 @@ export class ProxmoxClient {
   async listNodes(): Promise<ProxmoxNode[]> {
     try {
       const response = await this.client.get('/nodes');
-      return response.data.data;
+      const nodes: ProxmoxNode[] = response.data.data ?? [];
+      const seen = new Set(nodes.map((node) => node.node));
+
+      // /nodes is the live membership from this host. /cluster/status also
+      // lists members this host can see as offline, so a missing peer still shows up.
+      try {
+        const cluster = await this.client.get('/cluster/status');
+        const members = (cluster.data.data ?? []).filter(
+          (row: { type?: string }) => row.type === 'node',
+        ) as Array<{ name?: string; online?: number | boolean; maxcpu?: number; maxmem?: number; maxdisk?: number }>;
+        for (const member of members) {
+          const name = member.name;
+          if (!name || seen.has(name)) continue;
+          nodes.push({
+            node: name,
+            status: member.online ? 'online' : 'offline',
+            cpu: 0,
+            maxcpu: member.maxcpu ?? 0,
+            mem: 0,
+            maxmem: member.maxmem ?? 0,
+            disk: 0,
+            maxdisk: member.maxdisk ?? 0,
+            uptime: 0,
+          });
+        }
+      } catch (clusterError) {
+        console.error('Cluster status unavailable:', clusterError);
+      }
+
+      return nodes;
     } catch (error) {
       throw new Error(`Failed to list nodes: ${error instanceof Error ? error.message : String(error)}`);
     }

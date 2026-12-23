@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import 'dotenv/config';
+import dotenv from 'dotenv';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import {
@@ -16,6 +16,10 @@ import { exec } from 'child_process';
 import { promisify } from 'util';
 
 const execAsync = promisify(exec);
+
+// The repo .env is the source of truth. A stale PROXMOX_* value inherited
+// from the Cursor process must not win, or API calls leave with a bad ticket.
+dotenv.config({ override: true });
 
 class ProxmoxMCPServer {
   private server: Server;
